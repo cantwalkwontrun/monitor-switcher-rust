@@ -48,12 +48,6 @@ pub struct Monitor {
     pub geometry: Option<Geometry>,
 }
 
-impl Monitor {
-    pub fn number(&self) -> &str {
-        self.device.strip_prefix(r"\\.\DISPLAY").unwrap_or("—")
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -166,14 +160,10 @@ impl Settings {
             .filter(|s| !s.trim().is_empty())
             .cloned()
             .unwrap_or_else(|| {
-                if monitor.device.is_empty() || monitor.number() == "—" {
-                    if monitor.name.trim().is_empty() {
-                        "Connected monitor".into()
-                    } else {
-                        monitor.name.clone()
-                    }
+                if monitor.name.trim().is_empty() {
+                    "Connected monitor".into()
                 } else {
-                    format!("GDI DISPLAY{}", monitor.number())
+                    monitor.name.clone()
                 }
             })
     }
@@ -369,6 +359,21 @@ pub fn verify_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_hippo_switch_is_ignored_without_changing_other_preferences() {
+        for value in [false, true] {
+            let preferences: Preferences = serde_json::from_str(&format!(
+                r#"{{"dark":false,"apply_on_start":false,"adult_hippo_antics":{value}}}"#
+            ))
+            .unwrap();
+            assert!(!preferences.dark);
+            assert!(!preferences.apply_on_start);
+            assert!(preferences.minimise_to_tray);
+            let serialised = serde_json::to_value(&preferences).unwrap();
+            assert!(serialised.get("adult_hippo_antics").is_none());
+        }
+    }
     #[test]
     fn invalid_profile_names_and_empty_sets_cannot_poison_existing_settings() {
         let original = Settings::default();
@@ -408,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn default_monitor_title_labels_gdi_sources_not_windows_identify_numbers() {
+    fn monitor_titles_do_not_change_when_windows_renumbers_gdi_sources() {
         let mut monitor = Monitor {
             path: r"\\?\DISPLAY#MODEL#A#{GUID}".into(),
             name: "Example".into(),
@@ -417,7 +422,9 @@ mod tests {
             geometry: None,
         };
         let settings = Settings::default();
-        assert_eq!(settings.title(&monitor), "GDI DISPLAY3");
+        assert_eq!(settings.title(&monitor), "Example");
+        monitor.device = r"\\.\DISPLAY13".into();
+        assert_eq!(settings.title(&monitor), "Example");
         monitor.device = "unrecognised source".into();
         assert_eq!(settings.title(&monitor), "Example");
         monitor.device.clear();

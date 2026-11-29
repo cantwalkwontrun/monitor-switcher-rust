@@ -33,6 +33,14 @@ fn utf16(text: &[u16]) -> String {
     String::from_utf16_lossy(&text[..text.iter().position(|c| *c == 0).unwrap_or(text.len())])
 }
 
+fn cached_lookup<K: Ord, V: Clone>(
+    cache: &mut BTreeMap<K, V>,
+    identity: K,
+    query: impl FnOnce() -> V,
+) -> V {
+    cache.entry(identity).or_insert_with(query).clone()
+}
+
 fn query(all: bool) -> AppResult<Snapshot> {
     let flags = if all {
         QDC_ALL_PATHS
@@ -70,6 +78,8 @@ fn query(all: bool) -> AppResult<Snapshot> {
         paths.truncate(count as usize);
         mode_data.truncate(modes as usize);
         let mut entries = Vec::new();
+        let mut targets = BTreeMap::new();
+        let mut sources = BTreeMap::new();
         for path in &paths {
             let active = path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
             if active && path.targetInfo.targetAvailable == 0 {
@@ -78,31 +88,46 @@ fn query(all: bool) -> AppResult<Snapshot> {
             if !active && path.targetInfo.targetAvailable == 0 {
                 continue;
             }
-            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-            target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: path.targetInfo.adapterId,
-                id: path.targetInfo.id,
-            };
-            let code = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
-            let identity = key(&utf16(&target.monitorDevicePath));
+            let (code, identity, friendly_name) = cached_lookup(
+                &mut targets,
+                (luid(path.targetInfo.adapterId), path.targetInfo.id),
+                || {
+                    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+                    target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    };
+                    let code = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
+                    (
+                        code,
+                        key(&utf16(&target.monitorDevicePath)),
+                        utf16(&target.monitorFriendlyDeviceName),
+                    )
+                },
+            );
             if code != 0 || !strong_path(&identity) {
                 if active {
                     return Err("An active monitor has no reliable physical identity. Refresh after Windows finishes detecting displays.".into());
                 }
                 continue;
             }
-            let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            };
-            let name_code = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
-            let device = if active && name_code == 0 {
-                utf16(&name.viewGdiDeviceName)
+            let device = if active {
+                cached_lookup(&mut sources, source(path), || {
+                    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                    name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    };
+                    if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0 {
+                        utf16(&name.viewGdiDeviceName)
+                    } else {
+                        String::new()
+                    }
+                })
             } else {
                 String::new()
             };
@@ -136,7 +161,7 @@ fn query(all: bool) -> AppResult<Snapshot> {
                 path: *path,
                 monitor: Monitor {
                     path: identity,
-                    name: utf16(&target.monitorFriendlyDeviceName),
+                    name: friendly_name,
                     device,
                     active,
                     geometry,
@@ -178,16 +203,36 @@ fn geometry(snapshot: &Snapshot) -> AppResult<BTreeMap<String, Geometry>> {
 }
 
 pub fn detect() -> AppResult<Vec<Monitor>> {
-    let snapshot = query(true)?;
+    detect_with(query, crate::monitor_devices::present_paths)
+}
+
+fn detect_with(
+    query_active: impl FnOnce(bool) -> AppResult<Snapshot>,
+    present: impl FnOnce() -> AppResult<BTreeSet<String>>,
+) -> AppResult<Vec<Monitor>> {
+    // Passive detection must never search all source/target route combinations.
+    let snapshot = query_active(false)?;
     geometry(&snapshot)?;
+    let present = present()?;
     let mut result = BTreeMap::new();
-    for e in snapshot.entries {
-        let replace = result
-            .get(&e.monitor.path)
-            .is_none_or(|m: &Monitor| !m.active && e.monitor.active);
-        if replace {
-            result.insert(e.monitor.path.clone(), e.monitor);
+    for e in snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| entry.monitor.active)
+    {
+        result.insert(e.monitor.path.clone(), e.monitor);
+    }
+    for identity in present {
+        if !strong_path(&identity) {
+            return Err("Invalid present monitor identity.".into());
         }
+        result.entry(identity.clone()).or_insert(Monitor {
+            path: identity,
+            name: "Connected monitor".into(),
+            device: String::new(),
+            active: false,
+            geometry: None,
+        });
     }
     Ok(result.into_values().collect())
 }
@@ -763,6 +808,80 @@ fn finish_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_detection_uses_active_routes_and_present_physical_interfaces_only() {
+        let snapshot = active_snapshot();
+        let active_path = snapshot.entries[0].monitor.path.clone();
+        let expected_geometry = snapshot.entries[0].monitor.geometry.clone();
+        let present: BTreeSet<_> = (0..32)
+            .map(|index| format!(r"\\?\DISPLAY#MODEL#{index}#{{GUID}}"))
+            .collect();
+        let detected = detect_with(
+            |all| {
+                assert!(
+                    !all,
+                    "Passive detection must not search every possible route"
+                );
+                Ok(snapshot.clone())
+            },
+            || Ok(present),
+        )
+        .unwrap();
+        assert_eq!(detected.len(), 32);
+        assert_eq!(detected.iter().filter(|monitor| monitor.active).count(), 1);
+        assert_eq!(
+            detected
+                .iter()
+                .find(|monitor| monitor.path == active_path)
+                .unwrap()
+                .geometry,
+            expected_geometry
+        );
+        assert!(
+            detected
+                .iter()
+                .filter(|monitor| !monitor.active)
+                .all(|monitor| monitor.geometry.is_none() && monitor.device.is_empty())
+        );
+        let disconnected = detect_with(
+            |all| {
+                assert!(!all);
+                Ok(snapshot.clone())
+            },
+            || Ok(BTreeSet::new()),
+        )
+        .unwrap();
+        assert_eq!(disconnected.len(), 1);
+        assert_eq!(disconnected[0].path, active_path);
+        assert!(
+            detect_with(
+                |all| {
+                    assert!(!all);
+                    Ok(snapshot)
+                },
+                || Err("Synthetic interface failure".into())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn device_metadata_is_queried_once_per_adapter_and_identity() {
+        let mut cache = BTreeMap::new();
+        let mut calls = 0;
+        for adapter in [1, 2] {
+            for _ in 0..32 {
+                let value = cached_lookup(&mut cache, ((adapter, 0_u32), 7_u32), || {
+                    calls += 1;
+                    format!("Adapter {adapter}")
+                });
+                assert_eq!(value, format!("Adapter {adapter}"));
+            }
+        }
+        assert_eq!(calls, 2);
+        assert_eq!(cache.len(), 2);
+    }
+
     fn entry(target: usize, source_id: u32, active: bool) -> Entry {
         let mut path = DISPLAYCONFIG_PATH_INFO::default();
         path.sourceInfo.id = source_id;

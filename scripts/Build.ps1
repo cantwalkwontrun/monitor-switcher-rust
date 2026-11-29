@@ -21,10 +21,9 @@ try {
     if (-not $TestOnly) {
         & (Join-Path $ToolchainBin 'cargo.exe') build --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
-        $dist = Join-Path $projectRoot 'dist'
         & (Join-Path $PSScriptRoot 'Write-BuildOutput.ps1') `
             -SourceExecutable (Join-Path $projectRoot 'target\x86_64-pc-windows-msvc\release\MonitorSwitcher.exe') `
-            -OutputDirectory $dist
+            -OutputDirectory (Join-Path $projectRoot 'dist')
     }
 } finally {
     Pop-Location

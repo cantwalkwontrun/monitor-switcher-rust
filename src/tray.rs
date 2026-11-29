@@ -10,6 +10,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
+        Devices::Display::GUID_DEVINTERFACE_MONITOR,
         Foundation::*,
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -42,6 +43,7 @@ static NATIVE_STATE: Mutex<Option<NativeState>> = Mutex::new(None);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static ICON_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static REGISTRATION_RESET: AtomicBool = AtomicBool::new(false);
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 const CALLBACK: u32 = WM_APP + 17;
 const SHOW: u32 = WM_APP + 18;
 
@@ -106,7 +108,47 @@ fn register_icon(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd)) != 0 }
 }
 
+unsafe fn is_display_change(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    if msg == WM_DISPLAYCHANGE
+        || (msg == WM_POWERBROADCAST
+            && matches!(wp as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND))
+    {
+        return true;
+    }
+    if msg != WM_DEVICECHANGE
+        || !matches!(wp as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+        || lp == 0
+    {
+        return false;
+    }
+    // Windows supplies this broadcast structure for the duration of the callback.
+    let header = unsafe { &*(lp as *const DEV_BROADCAST_HDR) };
+    if header.dbch_devicetype != DBT_DEVTYP_DEVICEINTERFACE
+        || header.dbch_size < std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32
+    {
+        return false;
+    }
+    let device = unsafe { &*(lp as *const DEV_BROADCAST_DEVICEINTERFACE_W) };
+    let class = device.dbcc_classguid;
+    class.data1 == GUID_DEVINTERFACE_MONITOR.data1
+        && class.data2 == GUID_DEVINTERFACE_MONITOR.data2
+        && class.data3 == GUID_DEVINTERFACE_MONITOR.data3
+        && class.data4 == GUID_DEVINTERFACE_MONITOR.data4
+}
+
+fn notify_display_change() {
+    if !DISPLAY_CHANGED.swap(true, Ordering::AcqRel)
+        && let Some(state) = native_state()
+    {
+        // Never reveal a hidden app, inspect devices or mutate displays in a PnP callback.
+        state.context.request_repaint();
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if unsafe { is_display_change(msg, wp, lp) } {
+        notify_display_change();
+    }
     if msg == WM_MEASUREITEM && lp != 0 && unsafe { crate::tray_menu::measure(hwnd, lp) } {
         return 1;
     }
@@ -215,12 +257,23 @@ impl Registration {
 
 pub struct Tray {
     hwnd: HWND,
+    display_notification: HDEVNOTIFY,
     registration: Registration,
     pub events: Receiver<TrayEvent>,
 }
 impl Tray {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
-        let window = match cc.window_handle().map_err(|e| e.to_string())?.as_raw() {
+        Self::from_window(
+            cc.window_handle().map_err(|e| e.to_string())?.as_raw(),
+            &cc.egui_ctx,
+        )
+    }
+
+    pub fn from_window(
+        handle: RawWindowHandle,
+        context: &eframe::egui::Context,
+    ) -> Result<Self, String> {
+        let window = match handle {
             RawWindowHandle::Win32(window) => window.hwnd.get(),
             _ => return Err("The notification area requires a native Windows window.".into()),
         };
@@ -259,15 +312,26 @@ impl Tray {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = Some(NativeState {
                 sender: tx,
-                context: cc.egui_ctx.clone(),
+                context: context.clone(),
                 main_window: window,
                 owner_window: hwnd as isize,
             });
             let available = register_icon(hwnd);
             ICON_AVAILABLE.store(available, Ordering::Release);
             REGISTRATION_RESET.store(false, Ordering::Release);
+            DISPLAY_CHANGED.store(false, Ordering::Release);
+            let mut filter = DEV_BROADCAST_DEVICEINTERFACE_W::default();
+            filter.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+            filter.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+            filter.dbcc_classguid = GUID_DEVINTERFACE_MONITOR;
+            let display_notification = RegisterDeviceNotificationW(
+                hwnd,
+                ptr::addr_of!(filter).cast(),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
             Ok(Self {
                 hwnd,
+                display_notification,
                 registration: Registration::new(available, Instant::now()),
                 events: rx,
             })
@@ -276,6 +340,14 @@ impl Tray {
 
     pub fn is_available(&self) -> bool {
         ICON_AVAILABLE.load(Ordering::Acquire)
+    }
+
+    pub fn supports_display_changes(&self) -> bool {
+        !self.display_notification.is_null()
+    }
+
+    pub fn take_display_change(&self) -> bool {
+        DISPLAY_CHANGED.swap(false, Ordering::AcqRel)
     }
 
     pub fn next_retry_delay(&self) -> Option<Duration> {
@@ -307,6 +379,9 @@ impl Drop for Tray {
         }
         drop(state);
         unsafe {
+            if !self.display_notification.is_null() {
+                UnregisterDeviceNotification(self.display_notification);
+            }
             let data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: self.hwnd,
@@ -352,6 +427,52 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_notifications_ignore_unrelated_usb_devices_and_accept_resume() {
+        fn arrival(device: &DEV_BROADCAST_DEVICEINTERFACE_W) -> bool {
+            unsafe {
+                is_display_change(
+                    WM_DEVICECHANGE,
+                    DBT_DEVICEARRIVAL as _,
+                    ptr::from_ref(device) as LPARAM,
+                )
+            }
+        }
+        let mut device = DEV_BROADCAST_DEVICEINTERFACE_W::default();
+        device.dbcc_size = std::mem::size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+        device.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        device.dbcc_classguid = GUID_DEVINTERFACE_MONITOR;
+        let pointer = ptr::addr_of!(device) as LPARAM;
+        assert!(unsafe { is_display_change(WM_DISPLAYCHANGE, 0, 0) });
+        assert!(unsafe { is_display_change(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as _, 0) });
+        assert!(unsafe { is_display_change(WM_DEVICECHANGE, DBT_DEVICEARRIVAL as _, pointer) });
+        assert!(unsafe {
+            is_display_change(WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE as _, pointer)
+        });
+        assert!(!unsafe { is_display_change(WM_DEVICECHANGE, DBT_DEVICEARRIVAL as _, 0) });
+        assert!(!unsafe {
+            is_display_change(WM_DEVICECHANGE, DBT_DEVICEQUERYREMOVE as _, pointer)
+        });
+        device.dbcc_classguid = windows_sys::core::GUID::default();
+        assert!(!arrival(&device));
+        device.dbcc_classguid = GUID_DEVINTERFACE_MONITOR;
+        device.dbcc_size = 0;
+        assert!(!arrival(&device));
+        assert!(!unsafe { is_display_change(WM_COMMAND, 0, 0) });
+    }
+
+    #[test]
+    fn bursts_of_display_notifications_are_coalesced() {
+        DISPLAY_CHANGED.store(false, Ordering::Release);
+        for _ in 0..1000 {
+            notify_display_change();
+        }
+        assert!(DISPLAY_CHANGED.swap(false, Ordering::AcqRel));
+        assert!(!DISPLAY_CHANGED.swap(false, Ordering::AcqRel));
+        notify_display_change();
+        assert!(DISPLAY_CHANGED.swap(false, Ordering::AcqRel));
+    }
 
     #[test]
     fn failed_initial_registration_is_reported_once_before_retrying() {

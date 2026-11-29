@@ -4,8 +4,9 @@ lang: en-GB
 
 # Monitor Switcher
 
-Switch named monitor profiles on 64-bit Windows 10 and Windows 11. Fonts, icon,
-licences and the application runtime are bundled in **MonitorSwitcher.exe**.
+Switch named monitor profiles on 64-bit Windows 10 and Windows 11. The icon,
+licences, fallback fonts and application runtime are bundled in **MonitorSwitcher.exe**.
+The interface uses Windows' installed Segoe UI when available.
 No installer, .NET, WebView2 or external monitor utility is required. Windows
 supplies its standard libraries and your graphics driver.
 
@@ -45,26 +46,46 @@ Existing profiles use this option until changed. If the current main display is
 disabled, the configured fallback or Windows chooses its replacement.
 
 Rename monitors in Settings,
-and drag only the three-line handle to reorder cards. Use the miniature diagram
+and drag the six-dot grip or use the up/down buttons to reorder cards. Use the miniature diagram
 to enable or disable displays; arrange them in Windows Display Settings.
 Expanding monitor information shows the native physical identity.
-GDI source numbers are labelled as such; they are not guaranteed to match the
-numbers shown by Windows' **Identify** button. Use monitor names or aliases to
-distinguish displays.
+The model is shown once; expanded details use labelled fields and a wrapped
+physical identifier. Enable/Disable stays at the bottom-right of each card.
+Monitor cards use one column for up to three monitors, two for four to six,
+and up to three for larger sets, reducing columns on narrow screens. Only the
+card whose details are open expands. The window automatically fits the current
+tab and cannot be manually resized. Content scrolls when it exceeds the available
+screen height. Disabled displays appear as rounded menu chips.
+The diagram and cards use saved aliases or monitor model names, not temporary
+GDI source numbers or Windows **Identify** numbers. GDI source IDs remain
+available in expanded monitor information for diagnosis.
 Closing the window normally hides it in the notification area; its menu can
 reopen the app or exit. Exit waits for an active display transaction to finish.
 Use **Turn off displays** to put the displays to sleep after a two-second
 countdown; mouse or keyboard input wakes them without changing the monitor set.
+A small pixel hippo stays in the footer on every tab, including when no status
+message is shown. It reacts to tab changes, dialogues, ongoing operations,
+successful saves and errors, and looks surprised during the display-off
+countdown. Animation pauses in the tray and after display sleep until keyboard
+or mouse input reaches the window. While idle, it often jumps or grazes, sometimes
+bumps into a side and rarely catches cartoon fire. Smoking and fictional drug
+use followed by a dazed pose each have a 22% chance per idle-event roll.
+Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
+switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.
-Click or right-click a numbered monitor in the diagram for **Disable display**;
+Click or right-click a monitor in the diagram for **Disable display**;
 disabled connected monitors remain available below it with **Enable display**.
 These individual actions change desktop membership rather than putting one
 monitor to sleep. At least one display must remain enabled.
 If the notification-area icon is unavailable, the window stays accessible while
 registration is retried; it will not be hidden without a usable tray icon.
 While hidden, only background logic runs: the app does not build or paint its
-interface. Monitor detection and tray recovery use their next maintenance
-deadline, and completed operations wake the app directly.
+interface. Monitor detection follows Windows display-change notifications with
+a short settling delay. Only if notifications cannot be registered does it use
+a 30-second fallback scan. Passive detection queries active display paths and
+present monitor interfaces, not every possible source/target route. Full route
+searches are reserved for explicit display changes. Tray recovery uses its next
+maintenance deadline, and completed operations wake the app directly.
 Opening the executable again also reopens the running app without applying a profile.
 The tray menu follows the saved appearance and provides profile selection, Apply,
 Refresh, Settings, Diagnostics and saved preference toggles, including Windows startup.

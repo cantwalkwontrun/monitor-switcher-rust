@@ -99,7 +99,9 @@ pub fn visuals(dark: bool) -> egui::Visuals {
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0_f32, p.border);
         widget.fg_stroke = Stroke::new(1.5_f32, p.text);
+        widget.corner_radius = egui::CornerRadius::same(8);
     }
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
     visuals
 }
 
